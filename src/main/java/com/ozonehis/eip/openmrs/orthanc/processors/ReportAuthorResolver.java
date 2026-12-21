@@ -50,6 +50,11 @@ public class ReportAuthorResolver {
 
     public String resolve(String orthancStudyId, String instanceId) {
         try {
+            if (orthancTokenProvider.getToken() == null) {
+                // Orthanc token auth off: no audit log to read, no Keycloak token (UVL-EMR#1044)
+                log.debug("No Orthanc token, filing SR {} without its author", instanceId);
+                return null;
+            }
             String userId = findUploader(orthancStudyId, instanceId);
             if (userId == null) {
                 log.info("No upload audit log for SR {}, filing the report without its author", instanceId);

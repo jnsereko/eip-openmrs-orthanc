@@ -10,6 +10,7 @@ package com.ozonehis.eip.openmrs.orthanc.processors;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ozonehis.eip.openmrs.orthanc.Constants;
+import com.ozonehis.eip.openmrs.orthanc.RadiologyConcepts;
 import com.ozonehis.eip.openmrs.orthanc.config.OpenmrsConfig;
 import com.ozonehis.eip.openmrs.orthanc.config.OrthancTokenProvider;
 import com.ozonehis.eip.openmrs.orthanc.config.CursorStore;
@@ -26,10 +27,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.util.HashMap;
 import java.util.Map;
-import java.util.HashSet;
-import java.util.Set;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -62,6 +60,12 @@ public class ImagingSRProcessor implements Processor {
 
     @Autowired
     private ReportAuthorResolver reportAuthorResolver;
+
+    // The radiology concepts the worklist schedules (the shared concept set, or its
+    // fallback list), so a report is matched to its order for every concept that can
+    // have a worklist entry. A copy of the list kept here missed newer exams (UVL-EMR#1044).
+    @Autowired
+    private RadiologyConcepts radiologyConcepts;
 
     @Value("${orthanc.baseUrl:http://orthanc:8042}")
     private String orthancBaseUrl;
@@ -111,19 +115,15 @@ public class ImagingSRProcessor implements Processor {
             return;
         }
         try {
-            // Fetch instance metadata from Orthanc
-            Map<String, Object> headers = new HashMap<>();
-            headers.put(Constants.CAMEL_HTTP_METHOD, Constants.GET);
-            headers.put(Constants.CONTENT_TYPE, Constants.APPLICATION_JSON);
-            headers.put("token", orthancTokenProvider.getToken());
-
+            // Fetch instance metadata from Orthanc. The routes set the token header
+            // themselves; it is not passed here, where a null token (Orthanc token auth
+            // off) made Map.of throw and the report was never filed (UVL-EMR#1044).
             String instanceJson = producerTemplate.requestBodyAndHeaders(
                     "direct:orthanc-get-instance-route",
                     null,
                     Map.of(
                         Constants.CAMEL_HTTP_METHOD, Constants.GET,
                         Constants.CONTENT_TYPE, Constants.APPLICATION_JSON,
-                        "token", orthancTokenProvider.getToken(),
                         "orthanc.instance.id", instanceId
                     ),
                     String.class);
@@ -142,7 +142,6 @@ public class ImagingSRProcessor implements Processor {
                     Map.of(
                         Constants.CAMEL_HTTP_METHOD, Constants.GET,
                         Constants.CONTENT_TYPE, Constants.APPLICATION_JSON,
-                        "token", orthancTokenProvider.getToken(),
                         "orthanc.series.id", parentSeries
                     ),
                     String.class);
@@ -209,26 +208,6 @@ public class ImagingSRProcessor implements Processor {
         }
     }
 
-    // Radiology concept UUIDs - same whitelist used when creating worklist
-    // entries in RadiologyOrderWorklistProcessor.
-    private static final Set<String> RADIOLOGY_CONCEPT_UUIDS = new HashSet<>(java.util.Arrays.asList(
-        "e3dea2c8-62c6-4487-bdaa-1d009642f7ad", // RX01 - Chest X-ray
-        "82e7d36c-078d-40c6-9854-92b376099307", // RX02 - Abdominal X-ray
-        "701257a2-885e-4249-8319-d9597d2970af", // RX03 - Bone X-ray
-        "b25dcc00-800f-48ac-b31a-f1e9cc53d787", // RX04 - Intravenous urography
-        "81e0643c-a871-475e-8bd5-93945da8877d", // RX05 - Salpingo-urethrogram
-        "1a5e3d73-f897-47ed-840b-d4537b7cc586", // RX06 - Barium enema
-        "0a5ba175-fb7e-4d66-aa6a-ba058f3468c1", // RX07 - CT scan
-        "d0b5d4a0-1001-0000-0000-000000000001",
-        "d0b5d4a0-1002-0000-0000-000000000001",
-        "d0b5d4a0-1003-0000-0000-000000000001",
-        "d0b5d4a0-1004-0000-0000-000000000001",
-        "d0b5d4a0-1005-0000-0000-000000000001",
-        "d0b5d4a0-1006-0000-0000-000000000001",
-        "d0b5d4a0-1007-0000-0000-000000000001",
-        "d0b5d4a0-1008-0000-0000-000000000001"
-    ));
-
     /**
      * Resolves the exact radiology ServiceRequest (and its concept UUID) that
      * this SR's parent study corresponds to, using AccessionNumber as the
@@ -249,7 +228,6 @@ public class ImagingSRProcessor implements Processor {
                     Map.of(
                         Constants.CAMEL_HTTP_METHOD, Constants.GET,
                         Constants.CONTENT_TYPE, Constants.APPLICATION_JSON,
-                        "token", orthancTokenProvider.getToken(),
                         "orthanc.study.id", orthancStudyId
                     ),
                     String.class);
@@ -279,7 +257,7 @@ public class ImagingSRProcessor implements Processor {
                     if (!expectedAccession.equalsIgnoreCase(accessionNumber)) continue;
                     for (JsonNode coding : sr.path("code").path("coding")) {
                         String conceptCode = coding.path("code").asText("");
-                        if (RADIOLOGY_CONCEPT_UUIDS.contains(conceptCode)) {
+                        if (radiologyConcepts.contains(conceptCode)) {
                             log.info("Resolved SR to order {} (concept {}) via AccessionNumber {}",
                                 srId, conceptCode, accessionNumber);
                             return new String[] {srId, conceptCode};
@@ -295,10 +273,9 @@ public class ImagingSRProcessor implements Processor {
     }
 
     private JsonNode fetchSimplifiedTags(ObjectMapper mapper, String instanceId) throws java.io.IOException {
-        Request request = new Request.Builder()
-            .url(orthancBaseUrl + "/instances/" + instanceId + "/simplified-tags")
-            .header("token", orthancTokenProvider.getToken())
-            .build();
+        Request.Builder builder = new Request.Builder()
+            .url(orthancBaseUrl + "/instances/" + instanceId + "/simplified-tags");
+        Request request = OrthancTokenProvider.withToken(builder, orthancTokenProvider.getToken()).build();
         try (Response response = new OkHttpClient().newCall(request).execute()) {
             if (!response.isSuccessful() || response.body() == null) {
                 throw new java.io.IOException("Orthanc answered " + response.code() + " for SR " + instanceId + " tags");

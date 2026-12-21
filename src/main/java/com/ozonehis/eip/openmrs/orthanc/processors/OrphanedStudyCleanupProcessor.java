@@ -128,17 +128,29 @@ public class OrphanedStudyCleanupProcessor implements Processor {
 
     /**
      * Lightweight existence check - HEAD is not supported by Orthanc's REST API
-     * for this route, so we use GET but discard the body.
+     * for this route, so we use GET but discard the body. False only when Orthanc
+     * answers 404.
      */
     private boolean studyExistsInOrthanc(String orthancStudyId) {
         try {
-            Request request = new Request.Builder()
-                .url(orthancBaseUrl + "/studies/" + orthancStudyId)
-                .header("token", orthancTokenProvider.getToken())
+            Request request = OrthancTokenProvider.withToken(
+                    new Request.Builder().url(orthancBaseUrl + "/studies/" + orthancStudyId),
+                    orthancTokenProvider.getToken())
                 .get()
                 .build();
             try (Response response = httpClient.newCall(request).execute()) {
-                return response.isSuccessful();
+                // Only "not found" means the study is gone (UVL-EMR#1044). Any other answer -
+                // refused credentials or token (401, 403), Orthanc starting or overloaded (500,
+                // 503) - says nothing about the study and must delete nothing: it is checked
+                // again at the next run.
+                if (response.code() == 404) {
+                    return false;
+                }
+                if (!response.isSuccessful()) {
+                    log.warn("Orthanc answered {} for study {} - assuming it still exists (fail safe)",
+                        response.code(), orthancStudyId);
+                }
+                return true;
             }
         } catch (Exception e) {
             log.warn("Could not check existence of study {}: {} - assuming it still exists (fail safe)",

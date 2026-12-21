@@ -49,6 +49,15 @@ public class OrthancTokenProvider {
         return cachedToken;
     }
 
+    /**
+     * Adds the {@code token} header when there is a token. With Orthanc token auth off
+     * {@link #getToken()} returns null, and OkHttp rejects a null header value, so the
+     * request then goes without it (UVL-EMR#1044).
+     */
+    public static Request.Builder withToken(Request.Builder builder, String token) {
+        return token == null ? builder : builder.header("token", token);
+    }
+
     private void refreshToken() {
         try {
             OkHttpClient client = new OkHttpClient();
